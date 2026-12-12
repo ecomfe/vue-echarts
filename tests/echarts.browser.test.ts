@@ -3,11 +3,13 @@ import {
   createApp,
   defineComponent,
   h,
+  markRaw,
   nextTick,
   provide,
   reactive,
   ref,
   shallowRef,
+  toRaw,
   watch,
 } from "vue";
 import type { Ref, VNodeRef } from "vue";
@@ -1218,7 +1220,7 @@ describe("ECharts component", () => {
     expect(updateOptions).toEqual({ notMerge: true });
   });
 
-  it("observes the chart host and resizes before the initial commit", async () => {
+  it("observes the chart host without resizing an already correctly sized chart", async () => {
     const option = ref({ title: { text: "auto" } });
     const exposed = shallowRef<Exposed>();
     const observeSpy = vi.spyOn(window.ResizeObserver.prototype, "observe");
@@ -1226,7 +1228,8 @@ describe("ECharts component", () => {
     await renderChart(() => ({ option: option.value, autoresize: true }), exposed);
     await nextTick();
 
-    expect(chartStub.resize).toHaveBeenCalled();
+    expect(chartStub.resize).not.toHaveBeenCalled();
+    expect(chartStub.getZr().resize).not.toHaveBeenCalled();
     expect(observeSpy).toHaveBeenCalledWith(init.mock.calls[0][0]);
     observeSpy.mockRestore();
   });
@@ -1274,6 +1277,7 @@ describe("ECharts component", () => {
 
   it("stops deferred initialization when resize disposes the chart", async () => {
     const exposed = shallowRef<Exposed>();
+    chartStub.getWidth.mockReturnValueOnce(90);
     chartStub.resize.mockImplementation(() => getExposed(exposed).dispose());
 
     await renderChart(() => ({ option: {}, autoresize: true }), exposed);
@@ -1293,7 +1297,7 @@ describe("ECharts component", () => {
     await rendering;
     await nextTick();
 
-    expect(chartStub.resize).toHaveBeenCalledTimes(1);
+    expect(chartStub.resize).not.toHaveBeenCalled();
     expect(chartStub.setOption).toHaveBeenCalledTimes(1);
     expect(chartStub.setOption.mock.calls[0][0]).toMatchObject({
       title: { text: "latest" },
@@ -1316,7 +1320,7 @@ describe("ECharts component", () => {
     await rendering;
     await nextTick();
 
-    expect(chartStub.resize).toHaveBeenCalledTimes(1);
+    expect(chartStub.resize).not.toHaveBeenCalled();
     expect(chartStub.setOption).toHaveBeenCalledTimes(1);
     expect(chartStub.setOption.mock.calls[0][0]).toMatchObject(manualOption);
   });
@@ -1330,7 +1334,7 @@ describe("ECharts component", () => {
     await rendering;
     await nextTick();
 
-    expect(chartStub.resize).toHaveBeenCalledOnce();
+    expect(chartStub.resize).not.toHaveBeenCalled();
     expect(chartStub.clear).toHaveBeenCalledOnce();
     expect(chartStub.setOption).not.toHaveBeenCalled();
 
@@ -1372,6 +1376,7 @@ describe("ECharts component", () => {
     "initializes the latest option and theme before autoresize completes (manual: %s)",
     async (manualUpdate) => {
       const option = ref<Option>({ title: { text: "initial" } });
+      chartStub.getHeight.mockReturnValueOnce(40);
       const theme = ref<Theme | undefined>("dark");
       const exposed = shallowRef<Exposed>();
 
@@ -1487,6 +1492,128 @@ describe("ECharts component", () => {
     expect(chartStub.setOption.mock.calls[0][0]).toMatchObject({
       series: [{ data: [1, 2, 3, 4] }],
     });
+  });
+
+  it("tracks in-place array edits, including holes, under a plain option", async () => {
+    const data = reactive([1, 2, 3]);
+    const option = { series: [{ type: "line", data }] };
+    await renderChart(() => ({ option }), shallowRef<Exposed>());
+    chartStub.setOption.mockClear();
+    data[0]++;
+    data[1]++;
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledOnce();
+    delete data[1];
+    await nextTick();
+    data[1] = 4;
+    await nextTick();
+    data.push(5);
+    await nextTick();
+    data.length = 1;
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledTimes(5);
+    expect(getLastSetOptionCall(chartStub)[0]).toBe(option);
+  });
+
+  it("tracks nested array members and releases replaced data without entering markRaw", async () => {
+    const row = reactive([1, 2]);
+    const raw = reactive([3, 4]);
+    const source = reactive([row, row]);
+    const option = { dataset: [{ source }, { source: markRaw([raw]) }] };
+    await renderChart(() => ({ option }), shallowRef<Exposed>());
+    chartStub.setOption.mockClear();
+    row[1]++;
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledOnce();
+    source.splice(0, 2, [5, 6]);
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledTimes(2);
+    raw[0]++;
+    row[0]++;
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledTimes(2);
+    source[0][1]++;
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledTimes(3);
+  });
+
+  it("tracks nested refs, collections and enumerable symbols in data items", async () => {
+    const count = ref(0);
+    const extra = ref(0);
+    const rows = reactive(new Map([["a", { value: 1 }]]));
+    const groups = reactive(new Set(["one"]));
+    const item = { value: 1, count, rows, groups, [Symbol("extra")]: extra };
+    const option = { series: [{ type: "pie", data: [item] }] };
+    await renderChart(() => ({ option, updateOptions: {} }), shallowRef<Exposed>());
+    chartStub.setOption.mockClear();
+    count.value++;
+    await nextTick();
+    rows.get("a")!.value++;
+    await nextTick();
+    groups.add("two");
+    await nextTick();
+    extra.value++;
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledTimes(4);
+  });
+
+  it("skips non-enumerable metadata and observes replacement of typed data", async () => {
+    const internal = ref(0);
+    const source = reactive({ data: new Float64Array([1, 2]) });
+    Object.defineProperty(source, Symbol("private"), { value: internal });
+    const option = { series: [source] };
+    await renderChart(() => ({ option }), shallowRef<Exposed>());
+    chartStub.setOption.mockClear();
+    internal.value++;
+    source.data[0]++;
+    await nextTick();
+    expect(chartStub.setOption).not.toHaveBeenCalled();
+    source.data = new Float64Array([3, 4]);
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledOnce();
+    expect(getLastSetOptionCall(chartStub)[0]).toMatchObject(option);
+  });
+
+  it("copies only the branches that contain large reactive scalar or tuple arrays", async () => {
+    const data = reactive(Array.from({ length: 300 }, (_, i) => [i, i + 1]));
+    const source = reactive(Array.from({ length: 300 }, (_, i) => [String(i), null, i]));
+    const frozen = { data: markRaw(Array(300).fill(1)) };
+    const option = { dataset: { source }, series: [frozen, { data }] };
+    await renderChart(() => ({ option }), shallowRef<Exposed>());
+    const applied = getLastSetOptionCall(chartStub)[0] as typeof option;
+    expect(applied.series[0]).toBe(frozen);
+    expect(applied.series[1].data).toBe(toRaw(data));
+    expect(applied.dataset.source).toBe(toRaw(source));
+    expect(option.series[1].data).toBe(data);
+    expect(option.dataset.source).toBe(source);
+    data[100][1] = 55;
+    source[0][1] = 1;
+    await nextTick();
+    expect(chartStub.setOption).toHaveBeenCalledTimes(2);
+    expect(getLastSetOptionCall(chartStub)[0]).toHaveProperty("series.1.data.100.1", 55);
+  });
+
+  it("keeps proxies for object values and rechecks mixed arrays on every edit", async () => {
+    const amount = ref(4);
+    const point = { value: amount };
+    const data = reactive(Array<unknown>(300).fill(0));
+    const option = { series: { data } };
+    await renderChart(() => ({ option }), shallowRef<Exposed>());
+    const submitted = () => (getLastSetOptionCall(chartStub)[0] as typeof option).series.data;
+    expect(submitted()).toBe(toRaw(data));
+    data[299] = [0, point];
+    await nextTick();
+    expect(submitted()).toBe(data);
+    expect(submitted()[299]).toMatchObject([0, { value: 4 }]);
+    data[299] = point;
+    await nextTick();
+    expect(submitted()).toBe(data);
+    amount.value = 5;
+    await nextTick();
+    expect(submitted()[299]).toMatchObject({ value: 5 });
+    data[299] = 1;
+    await nextTick();
+    expect(submitted()).toBe(toRaw(data));
   });
 
   it("honors override.replaceMerge in update options", async () => {

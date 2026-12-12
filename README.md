@@ -161,6 +161,8 @@ See more examples [here](https://github.com/ecomfe/vue-echarts/tree/main/demo).
   ECharts' universal interface. Modifying this prop triggers Vue ECharts to compute an update plan and call `setOption`. Read more [here →](https://echarts.apache.org/en/option.html)
   Temporarily removing the prop pauses automatic updates without letting a later theme change roll the chart back to its initial option.
 
+  For large, immutable datasets, use Vue's [`markRaw`](https://vuejs.org/api/reactivity-advanced.html#markraw) on the array before putting it in a reactive option, e.g. `data: markRaw(points)`. Replace the array to publish new data. In-place edits inside it won't trigger an update.
+
   #### Smart update
 
   Reactive updates describe the complete configuration. Vue ECharts preserves existing models where merging can apply that configuration, and rebuilds when necessary to remove stale settings. A rebuild can reset interaction state such as legend selections and data zoom.
@@ -169,8 +171,9 @@ See more examples [here](https://github.com/ecomfe/vue-echarts/tree/main/demo).
   - A failed option or theme submission invalidates that baseline. The next smart update rebuilds instead of trusting a potentially partial update.
   - Automatic option, theme, and slot changes are batched after Vue updates. `clear()` takes effect immediately and cancels already queued automatic work; later changes can populate the chart again.
   - Manual `setOption` calls (only available when `manual-update` is `true`) behave like native ECharts, honouring only the per-call override you pass in and are not carried across re-initializations.
-  - Updates containing a graphic element `$action` keep normal merge for `graphic` so the command can target the existing element tree; safe removals of unrelated components still use `replaceMerge`. Changes requiring a full rebuild cannot be applied together with these commands. For complete snapshot semantics, describe the resulting graphic tree without `$action` commands.
-  - Otherwise, Vue ECharts analyses the change: component removals, reordering, and deletions inside anonymous components use `replaceMerge` when it can reproduce the requested order; deletions inside ID-matched components, identity ordering that `replaceMerge` cannot reproduce, newly introduced or shrinking non-component arrays, first-time ARIA configuration, and other risky changes fall back to `notMerge: true`.
+  - A graphic element `$action` targets the existing tree. Vue ECharts keeps normal merge for `graphic`, applies safe removals of unrelated components with `replaceMerge`, and defers any necessary full rebuild until the next automatic snapshot without commands.
+  - Component removals, reordering and field deletions inside anonymous components use `replaceMerge` when it can reproduce the requested order. Changing an explicit series type lets ECharts recreate that series while preserving unrelated interactions.
+  - Deleting fields from a retained ID-matched model, moving a surviving ID, adding or shrinking a non-component array, or introducing ARIA without an explicit `aria.enabled` can require a full rebuild with `notMerge: true`.
 
 - `update-options: object`
 

@@ -4,15 +4,17 @@ import {
   h,
   inject,
   onBeforeUnmount,
+  onBeforeUpdate,
   provide,
   shallowRef,
+  toRaw,
   type Slot,
   type SlotsType,
   watch,
 } from "vue";
 
 import type { Component } from "../types";
-import { warn } from "../utils";
+import { isIgnorableWatchChange, warn } from "../utils";
 import { GRAPHIC_COLLECTOR_KEY, GRAPHIC_PARENT_ID_KEY } from "./context";
 import { resolveIdentity } from "./identity";
 import type { GraphicComponentType } from "./component-type";
@@ -86,16 +88,15 @@ type SharedPropKey<T extends GraphicComponentType> = Exclude<
 >;
 type StylePropKey<T extends GraphicComponentType> = T extends "group"
   ? never
-  :
-      | NestedStylePropKey
-      | (T extends "text" ? GraphicTextCommonStyleKey : GraphicCommonStyleKey)
-      | (T extends keyof typeof SHAPE_KEYS_BY_TYPE
-          ? GraphicPathStyleKey
-          : T extends "text"
-            ? GraphicTextStyleKey
-            : T extends "image"
-              ? GraphicImageStyleKey
-              : never);
+  : | NestedStylePropKey
+    | (T extends "text" ? GraphicTextCommonStyleKey : GraphicCommonStyleKey)
+    | (T extends keyof typeof SHAPE_KEYS_BY_TYPE
+        ? GraphicPathStyleKey
+        : T extends "text"
+          ? GraphicTextStyleKey
+          : T extends "image"
+            ? GraphicImageStyleKey
+            : never);
 type PathPropKey<T extends GraphicComponentType> = T extends keyof typeof SHAPE_KEYS_BY_TYPE
   ? NestedShapePropKey | GraphicPathPropKey | (typeof SHAPE_KEYS_BY_TYPE)[T][number]
   : never;
@@ -142,9 +143,22 @@ export function createComponent<T extends GraphicComponentType>(
       let currentId: string | undefined;
       let element: HTMLElement | undefined;
 
-      watch([props, () => attrs], () => requestFlush(currentId, instance.uid), {
-        deep: true,
+      // Vue updates the shallow props object before this hook. Read its resolved
+      // values once, without tracking every absent prop on every graphic node.
+      function readInputs(): Record<string, unknown> {
+        const values = toRaw(props) as Record<string, unknown>;
+        const inputs = { ...attrs };
+        for (const key in values) {
+          if (values[key] !== undefined) inputs[key] = values[key];
+        }
+        return inputs;
+      }
+      const inputs = shallowRef(readInputs());
+      onBeforeUpdate(() => {
+        const next = readInputs();
+        if (!isIgnorableWatchChange(next, inputs.value)) inputs.value = next;
       });
+      watch(inputs, () => requestFlush(currentId, instance.uid), { deep: true });
 
       function register(): string {
         const id = resolveIdentity(
@@ -163,7 +177,7 @@ export function createComponent<T extends GraphicComponentType>(
             type,
             parentId: parentIdRef!.value,
             element,
-            props: props as Record<string, unknown>,
+            props: toRaw(props) as Record<string, unknown>,
             handlers: { ...attrs },
             sourceId: instance.uid,
           });

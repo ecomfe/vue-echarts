@@ -5,6 +5,16 @@ import type { Ref, PropType } from "vue";
 import type { EChartsType, AutoResize } from "../types";
 import { hasZeroDimension } from "../utils";
 
+// The internal host has no padding or scrollbars. Match the integer dimensions
+// used by both renderers, including when CSS layout produces fractional pixels.
+export function needsResize(container: HTMLElement, width: number, height: number): boolean {
+  const { clientWidth, clientHeight } = container;
+  return (
+    !hasZeroDimension(clientWidth, clientHeight) &&
+    (clientWidth !== width || clientHeight !== height)
+  );
+}
+
 export function useAutoresize(
   chart: Ref<EChartsType | undefined>,
   autoresize: Ref<AutoResize | undefined>,
@@ -25,17 +35,15 @@ export function useAutoresize(
         return;
       }
 
-      let observedWidth = chart.getWidth();
-      let observedHeight = chart.getHeight();
+      let measurable = false;
 
       const resize = () => {
-        if (hasZeroDimension(observedWidth, observedHeight)) {
+        if (!measurable) {
           return;
         }
         const width = chart.getWidth();
         const height = chart.getHeight();
-        // CSS is applied to the public root; the internal host has no padding or scrollbars.
-        if (container.clientWidth === width && container.clientHeight === height) {
+        if (!needsResize(container, width, height)) {
           return;
         }
         // Let the renderer resolve fractional CSS sizes and explicit dimensions.
@@ -50,8 +58,7 @@ export function useAutoresize(
       const throttledResize = wait ? throttle(resize, wait) : undefined;
 
       const observer = new ResizeObserver(([entry]) => {
-        observedWidth = entry.contentRect.width;
-        observedHeight = entry.contentRect.height;
+        measurable = !hasZeroDimension(entry.contentRect.width, entry.contentRect.height);
         (throttledResize ?? resize)();
       });
 

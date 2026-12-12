@@ -161,6 +161,8 @@ app.component('VChart', VueECharts)
   ECharts 的万能接口。修改这个 prop 会触发 ECharts 实例的 `setOption` 方法。查看[详情 →](https://echarts.apache.org/zh/option.html)
   暂时移除该 prop 会暂停自动更新，之后的主题变更也不会让图表回退到初始 option。
 
+  大量数据如果只会整体替换，可以先用 Vue 的 [`markRaw`](https://cn.vuejs.org/api/reactivity-advanced.html#markraw) 标记数组，再将它放入响应式配置中，例如 `data: markRaw(points)`。这样可以跳过对数组内容的深度监听。请替换整个数组来更新数据，原地修改其中的值不会触发更新。
+
   #### 智能更新
 
   自动 option、theme 和插槽变化会在 Vue 更新后合并处理。`clear()` 立即生效并取消已经排队的自动更新，后续变化仍可重新填充图表。
@@ -170,8 +172,9 @@ app.component('VChart', VueECharts)
   - 如果提供了 `update-options`（或通过 inject 注入），Vue ECharts 会直接把它传给 `setOption`，不会执行智能计划。移除它之后，首次源 option 智能更新会重建一次，以建立可靠的结构基线。
   - option 或主题提交失败会使结构基线失效。下一次智能更新会重建，避免依赖可能只完成了一部分的更新。
   - 手动调用 `setOption`（仅当 `manual-update` 为 `true` 时可用）与原生 ECharts 保持一致，只使用本次调用传入的参数，重新初始化后不会保留这些调用的效果。
-  - 如果更新中有 graphic 元素使用 `$action`，`graphic` 会保留普通合并，让命令能够作用于现有元素树；无关组件的安全删除仍会使用 `replaceMerge`。需要完整重建的变更无法与这些命令一起应用。若需要完整快照语义，请直接描述更新后的 graphic 元素树，不使用 `$action` 命令。
-  - 其他情况下，Vue ECharts 会分析差异：组件删除、重排及匿名组件内部的属性删除会在 `replaceMerge` 能还原目标顺序时使用它；已按 ID 匹配的组件内部属性删除、`replaceMerge` 无法还原的身份顺序变化、新增或缩短的非组件数组、首次 ARIA 配置及其他高风险变更会退回 `notMerge: true`。
+  - 如果 graphic 元素使用 `$action`，`graphic` 会保留普通合并，让命令作用于现有元素树。无关组件的安全删除仍会使用 `replaceMerge`。如果还需要完整重建，Vue ECharts 会等到下一次不含命令的自动更新时执行。
+  - 删除或重排组件、删除匿名组件内部的属性时，只要能还原目标顺序，就会使用 `replaceMerge`。将系列从一种显式指定的类型改为另一种时，ECharts 可以只重建这个系列，保留其他组件的交互状态。
+  - 删除按 ID 匹配并保留的组件内部属性、移动已有 ID 的位置、新增或缩短非组件数组，或首次配置 ARIA 但未指定 `aria.enabled` 等情况，可能需要通过 `notMerge: true` 完整重建。
 
 - `update-options: object`
 

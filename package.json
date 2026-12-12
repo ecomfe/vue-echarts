@@ -44,7 +44,9 @@
     "test:browser": "vitest run --project browser",
     "test:node": "vitest run --project node",
     "test:min": "vitest run --project browser-min",
-    "bench:graphic": "node scripts/bench-graphic.mjs"
+    "bench:graphic": "node scripts/bench.mjs graphic",
+    "bench:smart": "node scripts/bench.mjs smart",
+    "bench:update": "node scripts/bench.mjs update"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
