@@ -1,3 +1,19 @@
+## 8.4.0
+
+### Improvements
+
+- Reduced update time and memory use for large reactive datasets. Smart updates now reuse unchanged option structure across series and avoid repeated proxy reads for large arrays of values or coordinates.
+- Made `#graphic` updates faster by processing only changed elements when the tree is stable. Appending elements can now preserve existing animations.
+- Preserved legend selections and other interactions more often when switching series types, changing shorthand graphic elements, or setting `aria.enabled` explicitly.
+- Skipped an unnecessary initial `autoresize` when the chart already fits its container.
+
+### Fixes
+
+- Fixed `lazyUpdate` dropping earlier `#graphic` changes when several updates arrived before the same frame.
+- Fixed theme changes restoring outdated or removed `#graphic` content when using explicit `update-options`.
+- Fixed stale settings persisting after graphic `$action` commands. Smart updates now apply any deferred rebuild on the next snapshot without commands.
+- Fixed global options such as `backgroundColor` retaining their previous values when reset to `null`.
+
 ## 8.3.2
 
 ### Fixes
