@@ -21,6 +21,8 @@ const PROTOTYPE_SEGMENT_RE = /-__proto__(?:-|$)/;
 type SlotPrefix = keyof typeof SLOT_OPTION_PATHS;
 type SlotName = SlotPrefix | `${SlotPrefix}-${string}`;
 type SlotMap<T> = Partial<Record<SlotName, T>>;
+const EMPTY_NAMES: ReadonlySet<SlotName> = new Set();
+function noop(): void {}
 
 function isValidSlotName(key: string): key is SlotName {
   return (
@@ -118,23 +120,23 @@ export function useSlotOption(slots: VueSlots, onSlotsChange: () => void) {
   const isMounted = shallowRef(false);
   const ready = shallowRef(false);
 
-  const collectSlotNames = (warnInvalid = false): Set<SlotName> => {
-    const names = new Set<SlotName>();
+  const collectSlotNames = (warnInvalid = false): ReadonlySet<SlotName> => {
+    let names: Set<SlotName> | undefined;
     for (const key in slots) {
       if (key === "graphic") {
         continue;
       }
       if (isValidSlotName(key)) {
-        names.add(key);
+        (names ??= new Set()).add(key);
       } else if (warnInvalid) {
         warn(`Invalid slot name: ${key}`);
       }
     }
-    return names;
+    return names ?? EMPTY_NAMES;
   };
   collectSlotNames(true);
 
-  let slotNames: ReadonlySet<SlotName> = new Set();
+  let slotNames = EMPTY_NAMES;
   let nextSlotNames = slotNames;
   const patchedSlotNames = new Set<SlotName>();
   const callbacks = new Map<
@@ -205,13 +207,15 @@ export function useSlotOption(slots: VueSlots, onSlotsChange: () => void) {
   function prepare(src: Option): { option: Option; commit: () => void } {
     const names = collectSlotNames();
     syncSlotNames(names);
+    if (names.size === 0 && patchedSlotNames.size === 0) {
+      return { option: src, commit: noop };
+    }
     // Shared callback paths only clone each container once per submission.
     const writable = new WeakSet<Container>();
-    let root: Option | undefined;
+    const root = { ...src };
 
     for (const key of patchedSlotNames) {
       if (!names.has(key)) {
-        root ??= { ...src };
         writePath(root, getSlotPath(key), null, writable, true);
       }
     }
@@ -219,7 +223,6 @@ export function useSlotOption(slots: VueSlots, onSlotsChange: () => void) {
     const patchedNames: SlotName[] = [];
 
     for (const key of names) {
-      root ??= { ...src };
       let callback = callbacks.get(key);
       if (!callback) {
         const formatter = (payload: unknown): HTMLElement | undefined => {
@@ -244,7 +247,7 @@ export function useSlotOption(slots: VueSlots, onSlotsChange: () => void) {
     }
 
     return {
-      option: root ?? src,
+      option: root,
       commit: () => {
         // Native theme changes can replay callbacks from an older option backup.
         // Keep their cleanup paths until the chart instance is replaced.

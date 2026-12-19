@@ -19,6 +19,36 @@ vi.mock("echarts/core", () => createEChartsModule());
 const suite = setupGraphicSlotSuite();
 
 describe("graphic slot order and tree behavior", () => {
+  it("retains changes made during a native submission for the next batch", () => {
+    const collector = createCollector(vi.fn());
+    const root = document.createElement("div");
+    collector.setRoot(root);
+    try {
+      for (const [sourceId, id] of ["a", "b"].entries()) {
+        collector.register({
+          id,
+          sourceId,
+          type: "rect",
+          parentId: null,
+          props: {},
+          handlers: {},
+          element: root.appendChild(document.createElement("div")),
+        });
+      }
+      collector.collect().commit();
+      collector.requestFlush("a", 0);
+      const submitting = collector.collect();
+      collector.requestFlush("b", 1);
+      submitting.commit();
+      const next = collector.collect();
+      expect([...next.changes!].map((node) => node.id)).toEqual(["a", "b"]);
+      next.commit();
+      expect(collector.collect().changes?.size).toBe(0);
+    } finally {
+      collector.dispose();
+    }
+  });
+
   it("keeps current props and handlers in DOM order after registration updates", async () => {
     const collector = createCollector(() => undefined);
     const root = document.createElement("div");

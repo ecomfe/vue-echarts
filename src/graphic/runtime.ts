@@ -1,6 +1,6 @@
 import type { Ref, Slots, VNodeChild } from "vue";
 
-import type { Option } from "../types";
+import type { EChartsType, Option } from "../types";
 
 export type GraphicContext = {
   slots: Slots;
@@ -8,12 +8,15 @@ export type GraphicContext = {
   requestUpdate: () => void;
 };
 
+export type GraphicSubmission = {
+  graphic?: Option["graphic"];
+  replace: boolean;
+  commit: (lazyChart?: EChartsType) => void;
+};
+
 type GraphicRuntime = {
   cancelPendingFlush: () => void;
-  prepare: (
-    option: Option,
-    reset: boolean,
-  ) => { option: Option; replace: boolean; commit: () => void };
+  prepare: (reset: boolean, overridesSource: boolean) => GraphicSubmission | undefined;
   render: () => VNodeChild;
 };
 

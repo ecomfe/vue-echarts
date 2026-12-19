@@ -8,12 +8,13 @@ import {
   provide,
   ref,
   shallowRef,
+  Teleport,
 } from "vue";
 import type { Component, VNodeChild } from "vue";
 import type { ECElementEvent } from "echarts/core";
 import { describe, expect, it, vi } from "vitest";
 import { use } from "echarts/core";
-import { PieChart } from "echarts/charts";
+import { GaugeChart, PieChart } from "echarts/charts";
 import {
   GraphicComponent,
   LegendComponent,
@@ -30,7 +31,15 @@ import type { Option, UpdateOptions } from "../src/types";
 import { flushAnimationFrame } from "./helpers/dom";
 import { render } from "./helpers/testing";
 
-use([SVGRenderer, PieChart, GraphicComponent, LegendComponent, TitleComponent, TooltipComponent]);
+use([
+  SVGRenderer,
+  PieChart,
+  GaugeChart,
+  GraphicComponent,
+  LegendComponent,
+  TitleComponent,
+  TooltipComponent,
+]);
 
 async function mountChart(
   props: () => Record<string, unknown>,
@@ -81,6 +90,40 @@ function pieOption(value: number, animation = false): Option {
 }
 
 describe("reactive update contracts", () => {
+  it("lets a series type change drop its own fields without resetting other models", async () => {
+    const other = { id: "b", type: "pie", name: "B", data: [2] };
+    const option = ref<Option>({
+      animation: false,
+      legend: { data: ["A", "B"] },
+      series: [{ id: "a", type: "pie", name: "A", roseType: "area", data: [1] }, other],
+    });
+    const chart = await mountChart(() => ({ option: option.value }));
+    await nextTick();
+    chart.dispatchAction({ type: "legendUnSelect", name: "B" });
+    const submit = vi.spyOn(chart.chart!, "setOption");
+    option.value.series = [{ id: "a", type: "gauge", name: "A", data: [25] }, other];
+    await nextTick();
+    expect(submit.mock.lastCall?.[1]).toEqual({ notMerge: false });
+    const current = chart.getOption();
+    expect(current.series).toMatchObject([{ type: "gauge" }, { id: "b" }]);
+    expect(current).not.toHaveProperty("series.0.roseType");
+    expect(current.legend).toMatchObject([{ selected: { B: false } }]);
+  });
+
+  it("isolates native data from edits while continuing to observe the original array", async () => {
+    const data = ref(Array.from({ length: 300 }, () => 1));
+    const option = {
+      animation: false,
+      series: { type: "pie", label: { show: false }, data: data.value },
+    };
+    const chart = await mountChart(() => ({ option }));
+    await nextTick();
+    data.value[150] = 42;
+    expect(chart.getOption()).toHaveProperty("series.0.data.150", 1);
+    await nextTick();
+    expect(chart.getOption()).toHaveProperty("series.0.data.150", 42);
+  });
+
   it("preserves interaction and graphic elements while animating new data", async () => {
     const option = ref(pieOption(1));
     const chart = await mountChart(() => ({ option: option.value }));
@@ -534,6 +577,288 @@ describe("update ownership and scheduling", () => {
 });
 
 describe("graphic update continuity", () => {
+  it("skips a graphic-only submission for nodes teleported outside the chart", async () => {
+    registerExtension();
+    const external = document.createElement("div");
+    const show = ref(false);
+    const chart = await mountChart(() => ({}), undefined, {
+      graphic: () => [
+        h(GRect, { id: "in", width: 10, height: 10 }),
+        h(Teleport, { to: external }, show.value ? [h(GRect, { id: "out" })] : []),
+      ],
+    });
+    await nextTick();
+    const submit = vi.spyOn(chart.chart!, "setOption");
+    show.value = true;
+    await nextTick();
+    expect(external.childElementCount).toBe(1);
+    show.value = false;
+    await nextTick();
+    expect(submit).not.toHaveBeenCalled();
+    expect(chart.getZr().storage.getDisplayList()).toMatchObject([{ id: "in" }]);
+  });
+
+  it("preserves a consumed once handler when a group ID changes", async () => {
+    registerExtension();
+    const id = ref("old");
+    const click = vi.fn();
+    const chart = await mountChart(() => ({}), undefined, {
+      graphic: () =>
+        h(GGroup, { id: id.value }, () => [
+          h(GRect, { id: "marker", width: 10, height: 10, onClickOnce: click }),
+        ]),
+    });
+    await nextTick();
+    const marker = () => chart.getZr().storage.getDisplayList()[0];
+    const activate = () => (marker() as unknown as { onclick: () => void }).onclick();
+    activate();
+    expect(click).toHaveBeenCalledOnce();
+    id.value = "new";
+    await nextTick();
+    expect(marker().parent.id).toBe("new");
+    activate();
+    expect(click).toHaveBeenCalledOnce();
+  });
+
+  it("keeps clear authoritative when an updated listener cancels a lazy frame", async () => {
+    registerExtension();
+    const x = ref(0);
+    const chart = await mountChart(() => ({ updateOptions: { lazyUpdate: true } }), undefined, {
+      graphic: () => h(GRect, { id: "marker", x: x.value, width: 10, height: 10 }),
+    });
+    await nextTick();
+    await flushAnimationFrame();
+    function clear() {
+      chart.chart!.off("updated", clear);
+      chart.clear();
+    }
+    chart.chart!.on("updated", clear);
+    x.value++;
+    await nextTick();
+    await flushAnimationFrame();
+    expect(chart.getZr().storage.getDisplayList()).toHaveLength(0);
+    x.value++;
+    await nextTick();
+    await flushAnimationFrame();
+    expect(chart.getZr().storage.getDisplayList()).toMatchObject([
+      { id: "marker", shape: { x: 2 } },
+    ]);
+  });
+
+  it("does not read untouched siblings or callback paths when moving a single element", async () => {
+    registerExtension();
+    const x = ref(1);
+    const readWidth = vi.fn(() => 12);
+    const readTooltip = vi.fn(() => ({}));
+    const readGraphic = vi.fn(() => undefined);
+    const shape = {
+      get width() {
+        return readWidth();
+      },
+      height: 8,
+    };
+    const option = {
+      get tooltip() {
+        return readTooltip();
+      },
+      get graphic() {
+        return readGraphic();
+      },
+    };
+    const chart = await mountChart(() => ({ option }), undefined, {
+      tooltip: () => h("span", "tip"),
+      graphic: () => [
+        h(GRect, { id: "marker", x: x.value, width: 8, height: 8 }),
+        h(GRect, { id: "other", shape }),
+      ],
+    });
+    await nextTick();
+    readWidth.mockClear();
+    readTooltip.mockClear();
+    readGraphic.mockClear();
+    const submit = vi.spyOn(chart.chart!, "setOption");
+    x.value++;
+    await nextTick();
+    expect(submit).toHaveBeenCalledOnce();
+    expect(submit.mock.calls[0][0].graphic).toMatchObject({
+      elements: [{ id: "marker", shape: { x: 2 } }],
+    });
+    expect(readWidth).not.toHaveBeenCalled();
+    expect(readTooltip).not.toHaveBeenCalled();
+    expect(readGraphic).not.toHaveBeenCalled();
+  });
+
+  it("removes a nested field added by an earlier sparse update and retains group children", async () => {
+    registerExtension();
+    const stroke = ref<string>();
+    const x = ref(1);
+    const chart = await mountChart(() => ({ option: { animation: false } }), undefined, {
+      graphic: () =>
+        h(GGroup, { id: "parent", x: x.value }, () => [
+          h(GRect, { id: "marker", width: 10, height: 10, fill: "red", stroke: stroke.value }),
+        ]),
+    });
+    await nextTick();
+    const submit = vi.spyOn(chart.chart!, "setOption");
+    stroke.value = "blue";
+    await nextTick();
+    expect(submit.mock.lastCall?.[0].graphic).toMatchObject({
+      elements: [{ id: "marker", style: { stroke: "blue" } }],
+    });
+    x.value++;
+    await nextTick();
+    expect(submit.mock.lastCall?.[0].graphic).toMatchObject({ elements: [{ id: "parent", x: 2 }] });
+    stroke.value = undefined;
+    await nextTick();
+    expect(submit.mock.lastCall?.[1]).toMatchObject({ replaceMerge: ["graphic"] });
+    const applied = chart.getOption();
+    expect(applied.graphic).toMatchObject([
+      {
+        elements: [
+          {},
+          { id: "parent", x: 2 },
+          { id: "marker", parentId: "parent", style: { fill: "red" } },
+        ],
+      },
+    ]);
+    expect(applied).not.toHaveProperty("graphic.0.elements.2.style.stroke");
+  });
+
+  it("keeps existing elements on append and handles a later collision with the internal root", async () => {
+    registerExtension();
+    const ids = ref(["a"]);
+    const x = ref(1);
+    const chart = await mountChart(() => ({ option: { animation: false } }), undefined, {
+      graphic: () =>
+        ids.value.map((id) => h(GRect, { key: id, id, x: x.value, width: 8, height: 8 })),
+    });
+    await nextTick();
+    const first = chart.getZr().storage.getDisplayList()[0];
+    const submit = vi.spyOn(chart.chart!, "setOption");
+    ids.value.push("b");
+    await nextTick();
+    expect(submit.mock.lastCall?.[0].graphic).toMatchObject({ elements: [{ id: "b" }] });
+    expect(chart.getZr().storage.getDisplayList()[0]).toBe(first);
+    ids.value.push("__ve_graphic_root__");
+    await nextTick();
+    expect(submit.mock.lastCall?.[1]).toMatchObject({ replaceMerge: ["graphic"] });
+    x.value++;
+    await nextTick();
+    expect(chart.getOption().graphic).toMatchObject([
+      {
+        elements: [
+          { id: "__ve_graphic_root___" },
+          { id: "a", parentId: "__ve_graphic_root___" },
+          { id: "b", parentId: "__ve_graphic_root___" },
+          { id: "__ve_graphic_root__", parentId: "__ve_graphic_root___", shape: { x: 2 } },
+        ],
+      },
+    ]);
+  });
+
+  it("restores the latest graphic on theme replay with explicit merge options", async () => {
+    registerExtension();
+    const theme = ref({ backgroundColor: "white" });
+    const x = ref(1);
+    const chart = await mountChart(() => ({ theme: theme.value, updateOptions: {} }), undefined, {
+      graphic: () => h(GRect, { id: "marker", x: x.value, width: 10, height: 10 }),
+    });
+    await nextTick();
+    x.value = 20;
+    await nextTick();
+    theme.value = { backgroundColor: "black" };
+    await nextTick();
+    expect(chart.getOption().graphic).toMatchObject([{ elements: [{}, { shape: { x: 20 } }] }]);
+  });
+
+  it("keeps a removed slot out of the native theme backup on explicit merges", async () => {
+    registerExtension();
+    const visible = ref(true);
+    const theme = ref({ backgroundColor: "white" });
+    const chart = await mountChart(
+      () => ({ theme: theme.value, updateOptions: {} }),
+      undefined,
+      (): Record<string, () => VNodeChild> =>
+        visible.value ? { graphic: () => h(GRect, { id: "gone", width: 10, height: 10 }) } : {},
+    );
+    await nextTick();
+    visible.value = false;
+    await nextTick();
+    expect(chart.getZr().storage.getDisplayList()).toHaveLength(0);
+    theme.value = { backgroundColor: "black" };
+    await nextTick();
+    expect(chart.getZr().storage.getDisplayList()).toHaveLength(0);
+  });
+
+  it("paints all sparse changes made before the next lazy render", async () => {
+    registerExtension();
+    const a = ref(1);
+    const b = ref(2);
+    const chart = await mountChart(
+      () => ({ option: { animation: false }, updateOptions: { lazyUpdate: true, silent: true } }),
+      undefined,
+      {
+        graphic: () => [
+          h(GRect, { id: "a", x: a.value, width: 10, height: 10 }),
+          h(GRect, { id: "b", x: b.value, width: 10, height: 10 }),
+        ],
+      },
+    );
+    await nextTick();
+    await flushAnimationFrame();
+    a.value = 30;
+    await nextTick();
+    b.value = 40;
+    await nextTick();
+    await flushAnimationFrame();
+    await flushAnimationFrame();
+    expect(chart.getZr().storage.getDisplayList()).toMatchObject([
+      { id: "a", shape: { x: 30 } },
+      { id: "b", shape: { x: 40 } },
+    ]);
+    const submit = vi.spyOn(chart.chart!, "setOption");
+    a.value = 44;
+    await nextTick();
+    expect(submit.mock.lastCall?.[0].graphic).toMatchObject({
+      elements: [{ id: "a", shape: { x: 44 } }],
+    });
+    chart.clear();
+    await flushAnimationFrame();
+    await flushAnimationFrame();
+    expect(chart.getZr().storage.getDisplayList()).toHaveLength(0);
+  });
+
+  it("keeps a lazy tree replacement complete when a sibling moves before paint", async () => {
+    registerExtension();
+    const x = ref(1);
+    const stroke = ref<string | undefined>("blue");
+    const chart = await mountChart(
+      () => ({ option: { animation: false }, updateOptions: { lazyUpdate: true } }),
+      undefined,
+      {
+        graphic: () => [
+          h(GRect, { id: "a", width: 10, height: 10, stroke: stroke.value }),
+          h(GRect, { id: "b", width: 10, height: 10, x: x.value }),
+          h(GRect, { id: "c", width: 10, height: 10 }),
+        ],
+      },
+    );
+    await nextTick();
+    await flushAnimationFrame();
+    const submit = vi.spyOn(chart.chart!, "setOption");
+    stroke.value = undefined;
+    await nextTick();
+    x.value = 20;
+    await nextTick();
+    expect(submit.mock.lastCall?.[1]).toMatchObject({ replaceMerge: ["graphic"] });
+    await flushAnimationFrame();
+    expect(chart.getZr().storage.getDisplayList()).toMatchObject([
+      { id: "a" },
+      { id: "b", shape: { x: 20 } },
+      { id: "c" },
+    ]);
+  });
+
   it("omits unchanged graphics from a source-only update", async () => {
     registerExtension();
     const option = ref(pieOption(1));
@@ -578,6 +903,8 @@ describe("graphic update continuity", () => {
     { lazyUpdate: true, silent: true },
     { notMerge: true },
     { replaceMerge: "series" },
+    { replaceMerge: ["graphic"] },
+    { replaceMerge: ["series", "graphic"] },
   ])("submits the required source scope for graphic changes with %j", async (updateOptions) => {
     registerExtension();
     const x = ref(0);
@@ -600,10 +927,16 @@ describe("graphic update continuity", () => {
     await flushAnimationFrame();
     expect(submit).toHaveBeenCalledOnce();
     const payload = submit.mock.calls[0][0];
-    const fullSource = updateOptions?.notMerge || updateOptions?.replaceMerge === "series";
+    const replacements = [updateOptions?.replaceMerge].flat();
+    const fullSource = updateOptions?.notMerge || replacements.includes("series");
     expect(Boolean(payload.series)).toBe(Boolean(fullSource));
     expect(chart.getOption().series).toHaveLength(2);
-    if (!updateOptions?.notMerge) {
+    if (replacements.includes("graphic")) {
+      expect(payload.graphic).toMatchObject({
+        elements: [{ children: [{ id: "changing", shape: { x: 20 } }, { id: "stable" }] }],
+      });
+      expect(chart.getOption().legend).toMatchObject([{ selected: { B: false } }]);
+    } else if (!updateOptions?.notMerge) {
       expect(chart.getZr().storage.getDisplayList()).toEqual(expect.arrayContaining(before));
       expect(chart.getOption().legend).toMatchObject([{ selected: { B: false } }]);
       expect(payload.graphic).toMatchObject({ elements: [{ id: "changing", shape: { x: 20 } }] });

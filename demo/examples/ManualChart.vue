@@ -14,7 +14,7 @@ use([LinesChart, GeoComponent, TitleComponent, TooltipComponent]);
 type ChartInstance = InstanceType<typeof VChart>;
 
 interface FlightDataset {
-  airports: Array<[string, string, string, number, number]>;
+  airports: Array<[string, string, string, number, number | null]>;
   routes: Array<[number, number, number, number]>;
 }
 
@@ -29,7 +29,7 @@ function isFlightDataset(value: unknown): value is FlightDataset {
 
 const chart = shallowRef<ChartInstance | null>(null);
 const loading = shallowRef(false);
-const flightData = shallowRef<FlightDataset | null>(null);
+let flightOption: Option | undefined;
 
 const loadingOptions: LoadingOptions = {
   text: "",
@@ -39,11 +39,7 @@ const loadingOptions: LoadingOptions = {
   zlevel: 0,
 };
 
-async function load(): Promise<FlightDataset> {
-  if (flightData.value) {
-    return flightData.value;
-  }
-
+async function load(): Promise<Option> {
   loading.value = true;
   try {
     const [{ default: data }, { default: worldMap }] = await Promise.all([
@@ -59,32 +55,31 @@ async function load(): Promise<FlightDataset> {
       registerMap("world", worldMap);
     }
 
-    flightData.value = data;
-    return data;
+    return createFlightOption(data);
   } finally {
     loading.value = false;
   }
 }
 
-async function render(): Promise<void> {
-  let data = flightData.value;
-  if (!data) {
-    data = await load();
+function createFlightOption({ airports, routes }: FlightDataset): Option {
+  // Each flat Lines record contains the point count followed by two lon/lat pairs.
+  const coords = new Float64Array(routes.length * 5);
+  const visibleRoutes: FlightDataset["routes"] = [];
+  let offset = 0;
+  for (const route of routes) {
+    const from = airports[route[1]];
+    const to = airports[route[2]];
+    // A typed array would silently convert a missing latitude to zero.
+    if (from[4] == null || to[4] == null) continue;
+    visibleRoutes.push(route);
+    coords[offset++] = 2;
+    coords[offset++] = from[3];
+    coords[offset++] = from[4];
+    coords[offset++] = to[3];
+    coords[offset++] = to[4];
   }
 
-  const getAirportCoord = (index: number): [number, number] => [
-    data.airports[index][3],
-    data.airports[index][4],
-  ];
-
-  type Route = [[number, number], [number, number]];
-  const routes = data.routes.map<Route>(([, from, to]) => {
-    const fromCoord = getAirportCoord(from);
-    const toCoord = getAirportCoord(to);
-    return [fromCoord, toCoord];
-  });
-
-  chart.value?.setOption({
+  return {
     textStyle: { ...DEMO_TEXT_STYLE },
     title: {
       text: "World Flights",
@@ -96,9 +91,9 @@ async function render(): Promise<void> {
     },
     tooltip: {
       formatter({ dataIndex }: { dataIndex: number }) {
-        const route = data.routes[dataIndex];
-        const fromName = data.airports[route[1]][1];
-        const toName = data.airports[route[2]][1];
+        const route = visibleRoutes[dataIndex];
+        const fromName = airports[route[1]][1];
+        const toName = airports[route[2]][1];
         return `${fromName} > ${toName}`;
       },
     },
@@ -118,7 +113,8 @@ async function render(): Promise<void> {
       {
         type: "lines",
         coordinateSystem: "geo",
-        data: routes,
+        dimensions: ["value"],
+        data: coords.subarray(0, offset),
         lineStyle: {
           opacity: 0.05,
           width: 0.5,
@@ -127,7 +123,13 @@ async function render(): Promise<void> {
         blendMode: "lighter",
       },
     ],
-  } satisfies Option);
+  };
+}
+
+async function render(): Promise<void> {
+  flightOption ??= await load();
+  // A merged Lines model offsets flat coordinates by its previous buffer length.
+  chart.value?.setOption(flightOption, { replaceMerge: "series" });
 }
 </script>
 

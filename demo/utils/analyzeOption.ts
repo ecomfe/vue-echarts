@@ -62,7 +62,6 @@ interface ConvertedDiagnostics {
 }
 
 function convertDiagnostics(
-  sourceFile: ts.SourceFile,
   diagnostics: readonly ts.Diagnostic[] | undefined,
   wrapper: CodeWrapper,
 ): ConvertedDiagnostics {
@@ -72,7 +71,6 @@ function convertDiagnostics(
 
   const prefixLines = wrapper.prefix.split("\n").length - 1;
   const suffixLines = wrapper.suffix.split("\n").length - 1;
-  const lastLineIndex = sourceFile.getLineAndCharacterOfPosition(sourceFile.text.length).line;
   const results: AnalyzeDiagnostic[] = [];
   const issues: AnalysisIssue[] = [];
 
@@ -84,8 +82,9 @@ function convertDiagnostics(
       endColumn: 1,
     };
 
-    if (typeof diagnostic.start === "number") {
-      const file = diagnostic.file ?? sourceFile;
+    if (diagnostic.file && typeof diagnostic.start === "number") {
+      const file = diagnostic.file;
+      const lastLineIndex = file.getLineAndCharacterOfPosition(file.text.length).line;
       const startOffset = diagnostic.start;
       const endOffset = startOffset + (diagnostic.length ?? 0);
       const start = file.getLineAndCharacterOfPosition(startOffset);
@@ -187,33 +186,51 @@ ${guards}}
 
 function compileOption(code: string, strategy: StrategyName): AnalyzeResult & { output: string } {
   const wrapper = WRAPPERS[strategy];
-  const baseWrapped = `${wrapper.prefix}${code}${wrapper.suffix}`;
-  const baseSourceFile = ts.createSourceFile(
-    "ve-option.ts",
-    baseWrapped,
-    ts.ScriptTarget.ES2020,
-    true,
-    ts.ScriptKind.TSX,
-  );
-  const fallback = buildFallback(baseSourceFile);
-  const wrapped = fallback ? `${baseWrapped}\n${fallback}` : baseWrapped;
-  const sourceFile = fallback
-    ? ts.createSourceFile("ve-option.ts", wrapped, ts.ScriptTarget.ES2020, true, ts.ScriptKind.TSX)
-    : baseSourceFile;
+  const wrapped = `${wrapper.prefix}${code}${wrapper.suffix}`;
+  let fallback = "";
   const result = ts.transpileModule(wrapped, {
     compilerOptions,
     reportDiagnostics: true,
-    fileName: sourceFile.fileName,
+    fileName: "ve-option.ts",
+    // Read the last declaration from the parser already used by transpileModule.
+    // The fallback is plain JavaScript and never enters user diagnostics.
+    transformers: {
+      before: [
+        () => (source) => {
+          fallback = buildFallback(source);
+          return source;
+        },
+      ],
+    },
   });
   return {
     strategy,
-    ...convertDiagnostics(sourceFile, result.diagnostics, wrapper),
-    output: result.outputText,
+    ...convertDiagnostics(result.diagnostics, wrapper),
+    output: fallback ? `${result.outputText}\n${fallback}` : result.outputText,
   };
 }
 
 export async function analyzeOption(code: string): Promise<AnalyzeResult> {
-  let compiled = compileOption(code, /^\s*export\s+/m.test(code) ? "module" : "expression");
+  // Pasted chart JSON can contain megabytes of data literals. A JSON object
+  // already is the option and needs neither a TypeScript AST nor evaluation.
+  if (/^\s*\{/.test(code)) {
+    let option: unknown;
+    try {
+      option = JSON.parse(code);
+    } catch {
+      // JavaScript object literals can contain callbacks and unquoted keys.
+    }
+    if (option) {
+      return {
+        strategy: "expression",
+        diagnostics: [],
+        issues: [],
+        dependencies: getDependenciesFromOption(option),
+      };
+    }
+  }
+  const isModule = /^\s*(?:const|let|var)\s+/.test(code) || /^\s*export\s+/m.test(code);
+  let compiled = compileOption(code, isModule ? "module" : "expression");
   if (compiled.strategy === "expression" && compiled.issues.length > 0) {
     const module = compileOption(code, "module");
     if (module.issues.length < compiled.issues.length) {

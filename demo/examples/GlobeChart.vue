@@ -3,7 +3,7 @@ import { use } from "echarts/core";
 import { Bar3DChart } from "echarts-gl/charts";
 import { VisualMapComponent } from "echarts/components";
 import { GlobeComponent } from "echarts-gl/components";
-import { onMounted, shallowRef } from "vue";
+import { markRaw, onMounted, shallowRef } from "vue";
 import type { InitOptions, LoadingOptions, Option } from "../../src/types";
 import VChart from "../../src/ECharts";
 import world from "../assets/world.jpg";
@@ -96,7 +96,7 @@ onMounted(async () => {
       {
         type: "bar3D",
         coordinateSystem: "globe",
-        data: processed,
+        data: markRaw(processed),
         barSize: 0.6,
         minHeight: 0.2,
         silent: true,

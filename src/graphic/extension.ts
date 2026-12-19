@@ -1,13 +1,53 @@
 import { h, onScopeDispose, onUpdated } from "vue";
 import { use } from "echarts/core";
 import { GraphicComponent } from "echarts/components";
-import { buildOption, type GraphicElement } from "./build";
-import { planUpdate, type Signature } from "../update";
-import { createCollector } from "./collector";
+import { buildOption, toElement, type GraphicElement } from "./build";
+import { buildShape, hasShapeRemoval, type Shape } from "../update";
+import { createCollector, type GraphicBatch } from "./collector";
 import { GraphicMount } from "./mount";
-import { registerRuntime } from "./runtime";
+import { registerRuntime, type GraphicSubmission } from "./runtime";
 
 const ROOT_ID = "__ve_graphic_root__";
+
+type GraphicState = {
+  rootId: string;
+  shapes: Map<string, Shape>;
+};
+
+function prepareChanges(
+  batch: GraphicBatch,
+  previous?: GraphicState,
+): GraphicSubmission | undefined {
+  if (!previous || !batch.changes) return;
+
+  const elements: GraphicElement[] = [];
+  const shapes: Shape[] = [];
+  // Watchers can run in a different order from the rendered tree.
+  const nodes =
+    batch.changes.size === batch.nodes.length
+      ? batch.nodes
+      : [...batch.changes].sort((a, b) => a.index! - b.index!);
+  for (const node of nodes) {
+    if (node.id === previous.rootId) return;
+    const element = toElement(node);
+    const shape = buildShape(element);
+    const old = previous.shapes.get(node.id);
+    if (old && hasShapeRemoval(old, shape)) return;
+    element.parentId = node.parentId ?? previous.rootId;
+    elements.push(element);
+    shapes.push(shape);
+  }
+  return {
+    graphic: elements.length ? { elements } : undefined,
+    replace: false,
+    commit(lazyChart) {
+      for (let i = 0; i < elements.length; i++) {
+        previous.shapes.set(elements[i].id, shapes[i]);
+      }
+      batch.commit(lazyChart);
+    },
+  };
+}
 
 export function registerExtension(): void {
   use([GraphicComponent]);
@@ -16,17 +56,11 @@ export function registerExtension(): void {
     const { slots, manualUpdate, requestUpdate } = ctx;
     const collector = createCollector(handleFlush);
     let hasGraphicSlot = Boolean(slots.graphic);
-    let signature: Signature | undefined;
-    let versions = new Map<string, number | undefined>();
+    let applied: GraphicState | undefined;
 
     function handleFlush(): void {
       if (manualUpdate.value) {
-        const nodes = collector.getNodes();
-        const changed =
-          !slots.graphic ||
-          nodes.length !== versions.size ||
-          nodes.some((node) => versions.get(node.id) !== node.version);
-        if (!signature || !changed) {
+        if (!applied || (slots.graphic && collector.collect().changes?.size === 0)) {
           return;
         }
         collector.warn(
@@ -53,60 +87,40 @@ export function registerExtension(): void {
 
     return {
       cancelPendingFlush: collector.cancelPendingFlush,
-      prepare(option, reset) {
+      prepare(reset, overridesSource) {
         hasGraphicSlot = Boolean(slots.graphic);
-        collector.cancelPendingFlush();
         if (!hasGraphicSlot) {
+          if (!applied) return;
+          collector.cancelPendingFlush();
           return {
-            option,
             replace: false,
             commit: () => {
-              signature = undefined;
-              versions.clear();
+              applied = undefined;
             },
           };
         }
-        if (option.graphic) {
+        if (overridesSource) {
           collector.warn(
             "`#graphic` slot is provided, so `option.graphic` is ignored. Remove one of them to avoid ambiguity.",
             "option-graphic-override",
           );
         }
-        const nodes = collector.getNodes();
-        const nextOption = buildOption(nodes, ROOT_ID);
-        const planned = planUpdate(signature, nextOption);
-        const replace =
-          reset ||
-          !signature ||
-          planned.plan.notMerge ||
-          Boolean(planned.plan.replaceMerge?.length);
-        const nextVersions = new Map(nodes.map((node) => [node.id, node.version]));
-        const elements: GraphicElement[] = [];
-        function collectChanges(element: GraphicElement, parentId?: string): void {
-          if (
-            nextVersions.has(element.id) &&
-            nextVersions.get(element.id) !== versions.get(element.id)
-          ) {
-            const { children: _, ...props } = element;
-            props.parentId = parentId;
-            elements.push(props);
-          }
-          element.children?.forEach((child) => collectChanges(child, element.id));
+        const batch = collector.collect();
+        if (!reset) {
+          const delta = prepareChanges(batch, applied);
+          if (delta) return delta;
         }
-        if (!replace) {
-          nextOption.graphic.elements.forEach((element) => collectChanges(element));
-        }
-        const patched = { ...option };
-        delete patched.graphic;
-        if (replace || elements.length) {
-          patched.graphic = replace ? nextOption.graphic : { elements };
-        }
+        const shapes = new Map<string, Shape>();
+        const { graphic } = buildOption(batch.nodes, ROOT_ID, (element) => {
+          // Record only the node's own fields. The collector owns hierarchy and order.
+          shapes.set(element.id, buildShape(element));
+        });
         return {
-          option: patched,
-          replace,
-          commit: () => {
-            signature = planned.signature;
-            versions = nextVersions;
+          graphic,
+          replace: true,
+          commit: (lazyChart) => {
+            applied = { rootId: graphic.elements[0].id, shapes };
+            batch.commit(lazyChart, true);
           },
         };
       },

@@ -137,8 +137,9 @@ describe("graphic slot edge and integration behavior", () => {
     });
   });
 
-  it("resizes before the initial graphic commit with autoresize", async () => {
+  it("resizes a changed host before the initial graphic commit with autoresize", async () => {
     registerExtension();
+    suite.getChartStub().getWidth.mockReturnValueOnce(90);
 
     const option = { series: [{ type: "line", data: [1, 2, 3] }] };
     const Root = defineComponent({

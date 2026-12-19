@@ -118,7 +118,7 @@ function mergeHandlers(node: GraphicNode, target: Record<string, unknown>): void
   }
 }
 
-function toElement(node: GraphicNode, children?: GraphicElement[]): GraphicElement {
+export function toElement(node: GraphicNode): GraphicElement {
   const { type, id, props } = node;
   const shapeKeys: readonly string[] | undefined =
     SHAPE_KEYS_BY_TYPE[type as keyof typeof SHAPE_KEYS_BY_TYPE];
@@ -149,9 +149,6 @@ function toElement(node: GraphicNode, children?: GraphicElement[]): GraphicEleme
 
   if (type === "group") {
     mergeProps(out, GROUP_PROP_KEYS, props);
-    if (children?.length) {
-      out.children = children;
-    }
     return out as GraphicElement;
   }
 
@@ -182,6 +179,7 @@ function toElement(node: GraphicNode, children?: GraphicElement[]): GraphicEleme
 export function buildOption(
   nodes: Iterable<GraphicNode>,
   rootId: string,
+  onElement?: (element: GraphicElement) => void,
 ): { graphic: { elements: GraphicElement[] } } {
   const byParent = new Map<string | null, GraphicNode[]>();
   const occupiedRootIds = new Set<string>();
@@ -202,10 +200,12 @@ export function buildOption(
 
   const childrenOf = (parentId: string | null): GraphicElement[] | undefined =>
     byParent.get(parentId)?.map((node) => {
-      if (node.type !== "group") {
-        return toElement(node);
+      const element = toElement(node);
+      onElement?.(element);
+      if (node.type === "group" && byParent.has(node.id)) {
+        element.children = childrenOf(node.id);
       }
-      return toElement(node, childrenOf(node.id));
+      return element;
     });
 
   return {

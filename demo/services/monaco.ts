@@ -27,16 +27,12 @@ if (!globalWithMonaco.MonacoEnvironment) {
   };
 }
 
-const diagnosticsOptions: monaco.languages.typescript.DiagnosticsOptions = {
-  noSemanticValidation: true,
-  noSyntaxValidation: true,
-  noSuggestionDiagnostics: true,
-};
-
-monaco.languages.typescript.javascriptDefaults.setDiagnosticsOptions(diagnosticsOptions);
-monaco.languages.typescript.typescriptDefaults.setDiagnosticsOptions(diagnosticsOptions);
-monaco.languages.typescript.javascriptDefaults.setEagerModelSync(true);
-monaco.languages.typescript.typescriptDefaults.setEagerModelSync(true);
+// The option worker supplies diagnostics. Monaco's diagnostics provider starts
+// a language worker before checking whether individual validations are enabled.
+const { javascriptDefaults, typescriptDefaults } = monaco.languages.typescript;
+for (const defaults of [javascriptDefaults, typescriptDefaults]) {
+  defaults.setModeConfiguration({ ...defaults.modeConfiguration, diagnostics: false });
+}
 
 export type MonacoSeverity = "error" | "warning" | "info" | "hint";
 

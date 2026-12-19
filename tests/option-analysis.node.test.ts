@@ -125,6 +125,23 @@ describe("option analysis", () => {
     expect(results[1]).toEqual(results[0]);
   });
 
+  it("accepts pasted JSON and falls back to TypeScript for object literals", async () => {
+    const json = JSON.stringify({
+      tooltip: {},
+      series: [{ type: "bar", data: Array(10000).fill(1) }],
+    });
+    const result = await analyze(`  ${json}\n`);
+    expect(result).toEqual({
+      strategy: "expression",
+      diagnostics: [],
+      issues: [],
+      dependencies: ["TooltipComponent", "BarChart"],
+    });
+    expect(
+      await analyze("{ tooltip: { formatter: () => 'tip' }, series: [{ type: 'bar' }] }"),
+    ).toEqual(result);
+  });
+
   it("accepts option callbacks without invoking or serializing them", async () => {
     const result = await analyze(`export default {
       tooltip: { formatter() { throw new Error('do not invoke formatter'); } },

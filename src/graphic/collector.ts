@@ -1,5 +1,6 @@
 import { queuePostFlushCb } from "vue";
 
+import type { EChartsType } from "../types";
 import { isIgnorableWatchChange, warn as coreWarn } from "../utils";
 import type { EventHandler } from "../utils";
 
@@ -12,7 +13,14 @@ export type GraphicNode = {
   handlerCache?: Map<string, { source: unknown; handler: EventHandler }>;
   sourceId: number;
   element?: HTMLElement;
-  version?: number;
+  index?: number;
+};
+
+export type GraphicBatch = {
+  nodes: readonly GraphicNode[];
+  /** Undefined when the existing tree can no longer be patched in place. */
+  changes: ReadonlySet<GraphicNode> | undefined;
+  commit: (lazyChart?: EChartsType, replace?: boolean) => void;
 };
 
 export type GraphicCollector = {
@@ -21,20 +29,23 @@ export type GraphicCollector = {
   unregister: (id: string, sourceId: number) => void;
   warn: (message: string, onceKey: string) => void;
   getNodes: () => readonly GraphicNode[];
+  collect: () => GraphicBatch;
   requestFlush: (id?: string, sourceId?: number) => void;
   cancelPendingFlush: () => void;
   setRoot: (root: HTMLElement | undefined) => void;
   dispose: () => void;
 };
 
-type GraphicRegisterNode = Omit<GraphicNode, "handlerCache">;
+type GraphicRegisterNode = Omit<GraphicNode, "handlerCache" | "index">;
 
 export function createCollector(onFlush: () => void): GraphicCollector {
   const nodes = new Map<string, GraphicNode>();
   const seenInPass = new Map<string, number>();
   const warnedKeys = new Set<string>();
 
-  let version = 0;
+  let revision = 0;
+  let changes: Set<GraphicNode> | undefined;
+  let cancelFrame: (() => void) | undefined;
   let pending = false;
   let root: HTMLElement | undefined;
   let observer: MutationObserver | undefined;
@@ -63,9 +74,18 @@ export function createCollector(onFlush: () => void): GraphicCollector {
         nextNodes.push(node);
       }
     }
-    const changed =
-      nextNodes.length !== orderedNodes.length ||
-      nextNodes.some((node, index) => node.id !== orderedNodes[index].id);
+    // A stable prefix allows appending new elements without restarting old animations.
+    // Node identity also covers a remount, type change or move to another parent.
+    const replaced = orderedNodes.some((node, index) => node !== nextNodes[index]);
+    const changed = replaced || nextNodes.length !== orderedNodes.length;
+    if (replaced) {
+      changes = undefined;
+    }
+    for (let index = replaced ? 0 : orderedNodes.length; index < nextNodes.length; index++) {
+      const node = nextNodes[index];
+      node.index = index;
+      changes?.add(node);
+    }
     orderedNodes = nextNodes;
     return changed;
   }
@@ -73,6 +93,7 @@ export function createCollector(onFlush: () => void): GraphicCollector {
   function setRoot(value: HTMLElement | undefined): void {
     observer?.disconnect();
     root = value;
+    changes = undefined;
     orderedNodes = [];
     orderDirty = true;
     if (root) {
@@ -110,24 +131,29 @@ export function createCollector(onFlush: () => void): GraphicCollector {
 
     const existing = nodes.get(node.id);
     const sameSource = existing?.sourceId === node.sourceId;
-    const unchanged =
+    seenInPass.set(node.id, node.sourceId);
+    if (
       sameSource &&
       existing.type === node.type &&
       existing.parentId === node.parentId &&
-      existing.props === node.props &&
-      isIgnorableWatchChange(existing.handlers, node.handlers) &&
-      existing.element === node.element;
-
-    seenInPass.set(node.id, node.sourceId);
-    // Props and attrs are stable proxies; their watcher covers value-only changes.
-    if (unchanged) {
+      existing.element === node.element
+    ) {
+      // Handler replacement changes the element's payload, not its DOM position.
+      if (
+        existing.props !== node.props ||
+        !isIgnorableWatchChange(existing.handlers, node.handlers)
+      ) {
+        existing.props = node.props;
+        existing.handlers = node.handlers;
+        requestFlush(node.id, node.sourceId);
+      }
       return;
     }
 
     const registered = {
       ...node,
       handlerCache: sameSource ? existing?.handlerCache : undefined,
-      version: ++version,
+      index: undefined,
     };
     nodes.set(node.id, registered);
     orderDirty = true;
@@ -143,14 +169,22 @@ export function createCollector(onFlush: () => void): GraphicCollector {
       return;
     }
     nodes.delete(id);
+    changes?.delete(existing);
+    if (existing.element) byElement.delete(existing.element);
     orderDirty = true;
     requestFlush();
   }
 
   function requestFlush(id?: string, sourceId?: number): void {
+    revision++;
     const node = id === undefined ? undefined : nodes.get(id);
-    if (node && node.sourceId === sourceId) {
-      node.version = ++version;
+    if (
+      node &&
+      node.sourceId === sourceId &&
+      node.index !== undefined &&
+      orderedNodes[node.index] === node
+    ) {
+      changes?.add(node);
     }
     if (pending) {
       return;
@@ -171,6 +205,43 @@ export function createCollector(onFlush: () => void): GraphicCollector {
     return root ? orderedNodes : Array.from(nodes.values());
   }
 
+  function collect(): GraphicBatch {
+    cancelPendingFlush();
+    const current = revision;
+    function acknowledge(): void {
+      // Never acknowledge mutations made during a synchronous native submission.
+      if (revision === current) {
+        (changes ??= new Set()).clear();
+      }
+    }
+    return {
+      nodes: orderedNodes,
+      changes,
+      commit(lazyChart, replace) {
+        const animation = lazyChart?.getZr().animation;
+        // Until the replacement is painted there is no existing root to patch.
+        if (animation && replace) changes = undefined;
+        if (!animation || changes?.size === 0) {
+          acknowledge();
+          return;
+        }
+        // ECharts merges the model immediately but paints only the last graphic
+        // patch at its frame listener. Keep the union until that listener runs,
+        // even when silent suppresses the chart's updated event.
+        const cancel = () => animation.off("frame", onFrame);
+        function onFrame() {
+          // A native event can supersede this batch during frame dispatch.
+          if (cancelFrame !== cancel) return;
+          cancel();
+          cancelFrame = undefined;
+          acknowledge();
+        }
+        animation.on("frame", onFrame);
+        cancelFrame = cancel;
+      },
+    };
+  }
+
   function dispose(): void {
     cancelPendingFlush();
     setRoot(undefined);
@@ -178,6 +249,8 @@ export function createCollector(onFlush: () => void): GraphicCollector {
   }
 
   function cancelPendingFlush(): void {
+    cancelFrame?.();
+    cancelFrame = undefined;
     pending = false;
     syncOrder();
     beginPass();
@@ -189,6 +262,7 @@ export function createCollector(onFlush: () => void): GraphicCollector {
     unregister,
     warn,
     getNodes,
+    collect,
     requestFlush,
     cancelPendingFlush,
     setRoot,

@@ -17,10 +17,11 @@ import { init as initChart } from "echarts/core";
 import type { InjectionKey, PropType, VNodeChild } from "vue";
 
 import { usePublicAPI, type PublicMethods } from "./composables/api";
-import { useAutoresize, autoresizeProps } from "./composables/autoresize";
+import { useAutoresize, autoresizeProps, needsResize } from "./composables/autoresize";
 import { useLoading, loadingProps } from "./composables/loading";
+import { prepareData, watchOption } from "./composables/option";
 import { useSlotOption, type Slots } from "./composables/slot";
-import { hasZeroDimension, isIgnorableWatchChange, warn } from "./utils";
+import { isIgnorableWatchChange, warn } from "./utils";
 import { register, TAG_NAME } from "./wc";
 import { useRuntime as useGraphic } from "./graphic/runtime";
 import { useReactiveChartListeners, getRootAttrs } from "./core/events";
@@ -45,7 +46,6 @@ import type { EChartsElement } from "./wc";
 import "./style";
 
 const wcRegistered = register();
-const SKIP_AUTO_UPDATE = Symbol();
 type ApplyMode = "manual" | "graphic";
 enum UpdateReason {
   Option = 1,
@@ -129,6 +129,7 @@ const ECharts = /* @__PURE__ */ defineComponent({
     let optionApplied = false;
     let initDeferred = false;
     let graphicSlotApplied = false;
+    let backupHasGraphicSlot = false;
     let updateRevision = 0;
     let modelValid = false;
 
@@ -170,11 +171,18 @@ const ECharts = /* @__PURE__ */ defineComponent({
       // Native update events can submit another option before setTheme returns.
       themeApplied = true;
       try {
-        return runUpdate(
+        const applied = runUpdate(
           instance,
           () => instance.setTheme(realTheme.value || {}),
           lastSignature === undefined ? undefined : null,
         );
+        // Native theme recreation can restore an older graphic tree even when
+        // explicit update options bypass the source planner.
+        if (applied) {
+          modelValid = false;
+          graphicSlotApplied = backupHasGraphicSlot;
+        }
+        return applied;
       } catch (error) {
         if (updateRevision === revision) {
           themeApplied = false;
@@ -191,50 +199,66 @@ const ECharts = /* @__PURE__ */ defineComponent({
     ): void {
       const manual = mode === "manual";
       initDeferred = false;
-      const preparedSlots = prepareSlots(option);
-      const slotted = preparedSlots.option;
       const hasGraphicSlot = Boolean(graphic && slots.graphic);
       let updateOptions = manual ? manualOptions : (realUpdateOptions.value ?? undefined);
-      let nextSignature: Signature | null = null;
-
       const graphicOnly = mode === "graphic" && hasGraphicSlot && graphicSlotApplied && modelValid;
-      if (graphicOnly) {
-        nextSignature = lastSignature ?? null;
-      } else if (!manual && !updateOptions) {
+      const replaceMerge = updateOptions?.replaceMerge;
+      const omitSource =
+        graphicOnly &&
+        !updateOptions?.notMerge &&
+        (Array.isArray(replaceMerge)
+          ? replaceMerge.every((key) => key === "graphic")
+          : !replaceMerge || replaceMerge === "graphic");
+      const preparedSlots = omitSource ? undefined : prepareSlots(option);
+      let patched = preparedSlots?.option ?? {};
+      let overridesGraphic = false;
+      if (hasGraphicSlot && "graphic" in patched) {
         // An owned graphic tree is planned separately from the source it overrides.
-        const source = hasGraphicSlot ? { ...slotted, graphic: undefined } : slotted;
-        const planned = planUpdate(lastSignature ?? undefined, source);
-        const rebuild = !planned.signature.hasAction && lastSignature === null;
-        updateOptions = rebuild ? { ...planned.plan, notMerge: true } : planned.plan;
-        nextSignature = planned.signature;
+        const { graphic: ignored, ...source } = patched;
+        overridesGraphic = Boolean(ignored);
+        patched = source;
       }
 
-      const replaceMerge = updateOptions?.replaceMerge;
-      const replacements = typeof replaceMerge === "string" ? [replaceMerge] : (replaceMerge ?? []);
+      let nextSignature = graphicOnly ? (lastSignature ?? null) : null;
+      if (!graphicOnly && !manual && !updateOptions) {
+        const planned = planUpdate(lastSignature, patched);
+        updateOptions = planned.plan;
+        nextSignature = planned.signature;
+        patched = prepareData(patched);
+      }
+
+      const replacements = updateOptions?.replaceMerge;
+      const replacesGraphic = Array.isArray(replacements)
+        ? replacements.includes("graphic")
+        : replacements === "graphic";
       const preparedGraphic = graphic?.prepare(
-        slotted,
         !modelValid ||
           !graphicSlotApplied ||
           Boolean(updateOptions?.notMerge) ||
-          replacements.includes("graphic") ||
+          replacesGraphic ||
           manual,
+        overridesGraphic,
       );
-      let patched = preparedGraphic?.option ?? slotted;
       const replaceGraphic = preparedGraphic?.replace || (graphicSlotApplied && !hasGraphicSlot);
-      if (replaceGraphic && !updateOptions?.notMerge && !replacements.includes("graphic")) {
-        updateOptions = { ...updateOptions, replaceMerge: [...replacements, "graphic"] };
+      if (replaceGraphic && !updateOptions?.notMerge && !replacesGraphic) {
+        const keys = typeof replacements === "string" ? [replacements] : (replacements ?? []);
+        updateOptions = { ...updateOptions, replaceMerge: [...keys, "graphic"] };
       }
-      const replacesSource = replacements.some((key) => key !== "graphic");
-      if (graphicOnly && !updateOptions?.notMerge && !replacesSource) {
-        patched = { graphic: patched.graphic };
+      if (preparedGraphic?.graphic) {
+        patched = { ...patched, graphic: preparedGraphic.graphic };
+      } else if (omitSource) {
+        return;
       }
       syncListeners();
       if (!runUpdate(instance, () => instance.setOption(patched, updateOptions), nextSignature)) {
         return;
       }
-      preparedSlots.commit();
-      preparedGraphic?.commit();
+      preparedSlots?.commit();
+      preparedGraphic?.commit(updateOptions?.lazyUpdate ? instance : undefined);
       graphicSlotApplied = hasGraphicSlot;
+      // setTheme restores the first option of a model, including a slot that
+      // may since have been removed by a merge.
+      if (!optionApplied || updateOptions?.notMerge) backupHasGraphicSlot = hasGraphicSlot;
       optionApplied = true;
       if (!manual) {
         lastAutoOption = option;
@@ -305,6 +329,7 @@ const ECharts = /* @__PURE__ */ defineComponent({
       lastAutoOption = undefined;
       initDeferred = false;
       graphicSlotApplied = false;
+      backupHasGraphicSlot = false;
       instance?.dispose();
     }
 
@@ -338,7 +363,7 @@ const ECharts = /* @__PURE__ */ defineComponent({
           if (!isCurrent(instance)) {
             return;
           }
-          if (autoresize.value && !hasZeroDimension(host.offsetWidth, host.offsetHeight)) {
+          if (autoresize.value && needsResize(host, instance.getWidth(), instance.getHeight())) {
             instance.resize();
             if (!isCurrent(instance)) {
               return;
@@ -399,23 +424,10 @@ const ECharts = /* @__PURE__ */ defineComponent({
       { deep: true, flush: "sync" },
     );
 
-    function watchOption() {
-      return watch(
-        () => (manualUpdate.value ? SKIP_AUTO_UPDATE : props.option),
-        (option, previousOption) => {
-          if (
-            option !== SKIP_AUTO_UPDATE &&
-            previousOption !== SKIP_AUTO_UPDATE &&
-            (option ?? getAutoOption())
-          ) {
-            requestUpdate();
-          }
-        },
-        // Batch deep traversal, then submit after Vue has prepared slot containers and graphic nodes.
-        { deep: true },
-      );
+    function onOptionChange(): void {
+      if (getAutoOption()) requestUpdate();
     }
-    let stopOptionWatch = watchOption();
+    let stopOptionWatch = watchOption(props, onOptionChange);
     const stopModeWatch = watch(manualUpdate, () => scheduleUpdate(UpdateReason.Reinit), {
       flush: "sync",
     });
@@ -460,10 +472,11 @@ const ECharts = /* @__PURE__ */ defineComponent({
       cancelSlotUpdate();
       // Drop earlier queued source changes while observing changes made inside clear's events.
       stopOptionWatch();
-      stopOptionWatch = watchOption();
+      stopOptionWatch = watchOption(props, onOptionChange);
       if (runUpdate(instance, () => instance.clear(), undefined)) {
         lastAutoOption = undefined;
         graphicSlotApplied = false;
+        backupHasGraphicSlot = false;
         optionApplied = true;
       }
     };

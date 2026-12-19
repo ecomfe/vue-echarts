@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { planUpdate } from "../src/update";
 import { init, type EChartsOption } from "echarts";
+import { reactive, ref } from "vue";
 
 const linearGradient = {
   type: "linear" as const,
@@ -76,6 +77,89 @@ function applyPlannedUpdate(base: EChartsOption, update: EChartsOption) {
 
 describe("smart-update", () => {
   describe("buildSignature", () => {
+    it("shares stable structure without retaining data or missing in-place changes", () => {
+      const option = reactive({
+        series: [
+          { id: "a", type: "pie" as const, data: [1] },
+          {
+            id: "b",
+            type: "pie" as const,
+            data: [2],
+            label: { show: true, color: "red" } as {
+              show: boolean;
+              color?: string;
+              fontSize?: number;
+            },
+          },
+        ],
+      });
+      const first = buildSignature(option);
+      option.series[0].data[0]++;
+      option.series[1].label!.color = "blue";
+      const same = planUpdate(first, option);
+      expect(same.signature.collections.series).toBe(first.collections.series);
+      expect(same.plan).toEqual({ notMerge: false });
+
+      const label = option.series[1].label!;
+      delete label.color;
+      label.fontSize = 15;
+      const edited = planUpdate(same.signature, option);
+      expect(edited.plan).toEqual({ notMerge: true });
+      expect(edited.signature.collections.series![0]).toBe(first.collections.series![0]);
+      expect(edited.signature.collections.series![1].shape).toMatchObject({
+        label: { show: true, fontSize: true },
+      });
+      expect(first.collections.series![1].shape).toMatchObject({ label: { color: true } });
+      expect(planUpdate(edited.signature, option).plan).toEqual({ notMerge: false });
+    });
+
+    it("shares equal shapes across a batch edit and isolates a later exception", () => {
+      const series = ["a", "b", "c"].map((id) => ({
+        id,
+        type: "pie" as const,
+        label: { show: true, color: "red" } as { show: boolean; color?: string },
+      }));
+      const before = buildSignature({ series });
+      const original = before.collections.series!;
+      expect(original[0].shape).toBe(original[2].shape);
+
+      for (const item of series) delete item.label.color;
+      const batch = planUpdate(before, { series });
+      const edited = batch.signature.collections.series!;
+      expect(batch.plan).toEqual({ notMerge: true });
+      expect(edited[0].shape).toBe(edited[2].shape);
+      expect(original[1].shape).toMatchObject({ label: { color: true } });
+
+      series[1].label.color = "blue";
+      const unique = planUpdate(batch.signature, { series });
+      expect(unique.plan).toEqual({ notMerge: false });
+      const items = unique.signature.collections.series!;
+      expect(items[1].shape).toMatchObject({ label: { color: true } });
+      expect(items[0].shape).toEqual(items[2].shape);
+      expect(items[2].shape).not.toHaveProperty("label.color");
+      delete series[1].label.color;
+      expect(planUpdate(unique.signature, { series }).plan).toEqual({ notMerge: true });
+    });
+
+    it("reads reactive ref values even when enumerating the raw object's keys", () => {
+      const label = ref<{ color?: string }>({ color: "red" });
+      const option = reactive({ series: { id: "line", type: "line" as const, label } });
+      const before = buildSignature(option);
+      label.value = {};
+      expect(planUpdate(before, option).plan).toEqual({ notMerge: true });
+    });
+
+    it("keeps additions across a change of length and a later explicit undefined", () => {
+      const a = { id: "a", type: "pie" as const, label: { show: true } };
+      const b = { id: "b", type: "pie" as const };
+      const prev = buildSignature({ series: [a] });
+      const appended = planUpdate(prev, { series: [a, b] });
+      expect(appended.plan).toEqual({ notMerge: false });
+      expect(appended.signature.collections.series![0]).toBe(prev.collections.series![0]);
+      const removed = planUpdate(appended.signature, { series: [{ ...a, label: undefined }, b] });
+      expect(removed.plan).toEqual({ notMerge: true });
+      expect(removed.signature.collections.series![0].shape).not.toHaveProperty("label");
+    });
     it("collects leaves, objects, and component collections", () => {
       const option: EChartsOption = {
         title: { text: "foo" },
@@ -88,13 +172,13 @@ describe("smart-update", () => {
 
       const signature = buildSignature(option);
 
-      expect(Object.keys(signature.objectShapes)).toEqual(["backgroundColor"]);
-      expect(signature.leaves).toEqual(["color"]);
+      expect(Object.keys(signature.settings)).toEqual(["backgroundColor", "color"]);
+      expect(signature.settings.backgroundColor).toMatchObject({ colorStops: true });
+      expect(signature.settings.color).toBe(true);
       expect(signature.collections.dataset).toMatchObject([{ id: "ds1" }, { id: undefined }]);
       expect(signature.collections.series).toMatchObject([{ id: "a" }, { id: undefined }]);
       expect(signature.collections.tooltip).toHaveLength(1);
-      expect(signature.objectShapes.color).toBeUndefined();
-      expect(signature.leaves).not.toContain("title");
+      expect(signature.settings.title).toBeUndefined();
     });
 
     it("recognizes graphic element actions", () => {
@@ -112,9 +196,24 @@ describe("smart-update", () => {
 
       const signature = buildSignature(option);
 
-      expect(signature.leaves).toEqual(["color"]);
-      expect(signature.objectShapes.backgroundColor).not.toHaveProperty("global");
+      expect(signature.settings.animation).toBeUndefined();
+      expect(signature.settings.color).toBe(true);
+      expect(signature.settings.backgroundColor).not.toHaveProperty("global");
     });
+
+    it.each(["__proto__", "constructor", "toString"])(
+      "tracks literal legend names such as %s",
+      (name) => {
+        const base = buildSignature({ legend: { selected: { [name]: false } } });
+        expect(planUpdate(base, { legend: { selected: { [name]: true } } }).plan).toEqual({
+          notMerge: false,
+        });
+        expect(planUpdate(base, { legend: { selected: {} } }).plan).toEqual({
+          notMerge: false,
+          replaceMerge: ["legend"],
+        });
+      },
+    );
 
     it("does not traverse data arrays inside option containers", () => {
       const item = {};
@@ -253,6 +352,63 @@ describe("smart-update", () => {
     });
 
     describe("removal detection", () => {
+      it("restores a global default when a null setting would be ignored by merge", () => {
+        const cleared = { backgroundColor: null } as unknown as EChartsOption;
+        const { applied, plan } = applyPlannedUpdate({ backgroundColor: "red" }, cleared);
+        expect(plan).toEqual({ notMerge: true });
+        expect(applied).not.toHaveProperty("backgroundColor", "red");
+      });
+
+      it.each([true, false])("merges explicit aria.enabled = %s without a reset", (enabled) => {
+        const { plan, applied } = applyPlannedUpdate({}, { aria: { enabled } });
+        expect(plan).toEqual({ notMerge: false });
+        expect(applied).toMatchObject({ aria: { enabled } });
+      });
+
+      it("keeps a deferred reset through repeated graphic commands until a full snapshot", () => {
+        const target = { id: "a", type: "rect" as const, shape: { width: 10, height: 10 } };
+        const base = { backgroundColor: "red", graphic: [target] };
+        const command: EChartsOption = { graphic: [{ ...target, $action: "merge", x: 50 }] };
+        const snapshot = { graphic: [target] };
+        const chart = createChart();
+        try {
+          chart.setOption(base);
+          let signature = buildSignature(base);
+          for (let i = 0; i < 2; i++) {
+            const step = planUpdate(signature, command);
+            expect(step.plan).toEqual({ notMerge: false });
+            expect(step.signature.hasAction).toBe(true);
+            chart.setOption(command, step.plan);
+            signature = step.signature;
+          }
+          expect(chart.getOption().backgroundColor).toBe("red");
+          const restore = planUpdate(signature, snapshot);
+          expect(restore.plan).toEqual({ notMerge: true });
+          chart.setOption(snapshot, restore.plan);
+          expect(chart.getOption().backgroundColor).not.toBe("red");
+          expect(planUpdate(restore.signature, snapshot).plan).toEqual({ notMerge: false });
+        } finally {
+          chart.dispose();
+        }
+      });
+
+      it("preserves an untrusted baseline through a graphic command", () => {
+        const command = planUpdate(null, graphicOption([{ id: "x", $action: "remove" }]));
+        expect(command.plan).toEqual({ notMerge: false });
+        expect(planUpdate(command.signature, {}).plan).toEqual({ notMerge: true });
+      });
+
+      it("treats equivalent graphic shorthand and explicit elements as the same tree", () => {
+        const rect = { id: "a", type: "rect" as const, shape: { width: 10, height: 10 } };
+        const base = { graphic: [rect] };
+        const equivalent = { graphic: { elements: [rect] } };
+        expect(planUpdate(buildSignature(base), equivalent).plan).toEqual({ notMerge: false });
+        const { applied, plan } = applyPlannedUpdate(base, {
+          graphic: { type: "circle", id: "a", shape: { r: 5 } },
+        });
+        expect(plan).toEqual({ notMerge: false, replaceMerge: ["graphic"] });
+        expect(applied.graphic?.[0].elements).toMatchObject([{ id: "a", type: "circle" }]);
+      });
       it("does not mark replace when an empty component array is removed", () => {
         const base: EChartsOption = {
           series: [] as EChartsOption["series"],
@@ -308,6 +464,16 @@ describe("smart-update", () => {
           expect(planUpdate(buildSignature(update), base).plan).toEqual({ notMerge: false });
         },
       );
+
+      it.each(optionContainers)("tracks global object fields inside %s", (container) => {
+        const base = wrapOption(container, { backgroundColor: linearGradient });
+        const update = wrapOption(container, {
+          backgroundColor: { ...linearGradient, global: undefined },
+        });
+        const prev = buildSignature(base);
+        expect(planUpdate(prev, base).plan).toEqual({ notMerge: false });
+        expect(planUpdate(prev, update).plan).toEqual({ notMerge: true });
+      });
 
       it.each(optionContainers)(
         "removes nested component properties from same-length %s entries",
