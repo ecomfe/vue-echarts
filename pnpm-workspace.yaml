@@ -1,5 +1,5 @@
 overrides:
-  dompurify: "3.5.0"
+  dompurify: "3.5.1"
   "minimatch@9": "10.2.6"
 
 peerDependencyRules:
