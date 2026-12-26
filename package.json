@@ -71,7 +71,7 @@
     "oxlint": "^1.98.0",
     "pinia": "^4.1.0",
     "playwright": "^1.66.0",
-    "postcss-nested": "^8.0.1",
+    "postcss-nested": "^9.0.1",
     "publint": "^0.3.25",
     "releaselog": "^8.1.0",
     "tsdown": "^0.23.10",
