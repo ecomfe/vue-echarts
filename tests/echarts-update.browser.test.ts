@@ -1,5 +1,6 @@
 import {
   defineComponent,
+  effectScope,
   Fragment,
   h,
   inject,
@@ -287,6 +288,19 @@ describe("raw graphic updates", () => {
 });
 
 describe("update ownership and scheduling", () => {
+  it("keeps watching the option after the scope that called clear stops", async () => {
+    const title = ref({ text: "Before" });
+    const chart = await mountChart(() => ({ option: { title: title.value } }));
+    const caller = effectScope();
+    caller.run(() => chart.clear());
+    caller.stop();
+    expect(chart.getOption().title ?? []).toEqual([]);
+
+    title.value.text = "After";
+    await nextTick();
+    expect(chart.getOption().title).toMatchObject([{ text: "After" }]);
+  });
+
   it("keeps clear authoritative when an option update is interrupted by its updated event", async () => {
     const option = ref(pieOption(1));
     const theme = ref({ backgroundColor: "white" });
