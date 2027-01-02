@@ -1,5 +1,6 @@
 import {
   defineComponent,
+  effectScope,
   shallowRef,
   toRef,
   watch,
@@ -472,7 +473,11 @@ const ECharts = /* @__PURE__ */ defineComponent({
       cancelSlotUpdate();
       // Drop earlier queued source changes while observing changes made inside clear's events.
       stopOptionWatch();
-      stopOptionWatch = watchOption(props, onOptionChange);
+      // clear() may run inside a shorter-lived scope. Own the replacement
+      // watcher until the next clear, dispose or unmount.
+      const scope = effectScope(true);
+      scope.run(() => watchOption(props, onOptionChange));
+      stopOptionWatch = () => scope.stop();
       if (runUpdate(instance, () => instance.clear(), undefined)) {
         lastAutoOption = undefined;
         graphicSlotApplied = false;
